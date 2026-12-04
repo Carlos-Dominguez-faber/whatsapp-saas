@@ -253,6 +253,8 @@ function WhatsAppSection({
   );
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  // Zernio OAuth connect in flight (button disabled while it runs).
+  const [connecting, setConnecting] = useState(false);
   const [copied, setCopied] = useState(false);
   // Kapso numbers to choose from, when a test with a typed key found several.
   const [kapsoChoices, setKapsoChoices] = useState<KapsoNumberOption[]>([]);
@@ -316,12 +318,40 @@ function WhatsAppSection({
     });
   }
 
+  // T-2.1.3: start Zernio's OAuth flow. The typed API key goes to the server
+  // (never in the redirect), which finds-or-creates the workspace's Zernio
+  // profile and returns the hosted authUrl. The callback route stamps the
+  // connected accountId into the integration config.
+  async function handleConnect(platform: "instagram" | "facebook") {
+    setConnecting(true);
+    try {
+      const res = await fetch("/api/integrations/zernio/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          apiKey: znApiKey,
+          platform,
+          workspaceId,
+        }),
+      });
+      const json = (await res.json()) as { ok: boolean; authUrl?: string; error?: string };
+      if (json.ok && json.authUrl) {
+        window.location.href = json.authUrl;
+        return;
+      }
+      toast.error(json.error ?? "No se pudo iniciar la conexión con Zernio");
+    } catch {
+      toast.error("No se pudo iniciar la conexión con Zernio");
+    } finally {
+      setConnecting(false);
+    }
+  }
+
   async function handleTest() {
-    // The test endpoint only knows YCloud and Kapso for now; Conecta/Zernio
-    // get theirs with their connectors (Fases 2-3).
-    if (selected === "conecta" || selected === "zernio") {
+    // Conecta's test lands with its connector (Fase 3).
+    if (selected === "conecta") {
       toast.info(
-        `La prueba de conexión de ${label} estará disponible con su conector (Fases 2-3). Por ahora guarda y activa.`,
+        `La prueba de conexión de ${label} estará disponible con su conector (Fase 3). Por ahora guarda y activa.`,
       );
       return;
     }
@@ -344,7 +374,9 @@ function WhatsAppSection({
                     waba_id: kpWabaId.trim(),
                   },
                 }
-              : { provider: "ycloud", apiKey: ycApiKey },
+              : selected === "zernio"
+                ? { provider: "zernio", apiKey: znApiKey }
+                : { provider: "ycloud", apiKey: ycApiKey },
           ),
         },
       );
@@ -354,6 +386,7 @@ function WhatsAppSection({
         warnings?: string[];
         balance?: { balance?: unknown; currency?: unknown };
         phoneNumbers?: KapsoNumberOption[];
+        accounts?: { accountId: string; platform: string; username: string | null }[];
       };
       if (json.ok) {
         const detail =
@@ -361,9 +394,24 @@ function WhatsAppSection({
             ? json.balance
               ? ` — Saldo: ${json.balance.balance ?? "?"} ${json.balance.currency ?? ""}`
               : ""
-            : json.phoneNumbers?.[0]
-              ? ` — ${describeKapsoNumber(json.phoneNumbers[0])}`
-              : "";
+            : selected === "kapso"
+              ? json.phoneNumbers?.[0]
+                ? ` — ${describeKapsoNumber(json.phoneNumbers[0])}`
+                : ""
+              : json.accounts?.[0]
+                ? ` — ${json.accounts[0].platform}: ${json.accounts[0].username ?? json.accounts[0].accountId}`
+                : "";
+        // One DM account and nothing configured → fill the Account ID in.
+        if (
+          selected === "zernio" &&
+          json.accounts?.length === 1 &&
+          !znAccountId.trim()
+        ) {
+          setZnAccountId(json.accounts[0].accountId);
+          toast.info(
+            `Rellené el Account ID con ${json.accounts[0].platform} (${json.accounts[0].username ?? json.accounts[0].accountId}) — revisa y guarda`,
+          );
+        }
         setKapsoChoices([]);
         toast.success(`${label} conectado${detail}`);
         for (const warning of json.warnings ?? []) toast.warning(warning);
@@ -705,8 +753,8 @@ function WhatsAppSection({
                 autoComplete="off"
               />
               <p className="text-xs text-muted-foreground">
-                La cuenta conectada (llega al terminar el OAuth de Zernio); por
-                ahora se pega a mano.
+                La cuenta conectada de Instagram o Facebook. Se rellena sola al
+                terminar «Conectar con Zernio» (o pégala a mano).
               </p>
             </div>
             <div className="space-y-2">
@@ -720,11 +768,32 @@ function WhatsAppSection({
                 autoComplete="off"
               />
             </div>
-            <p className="text-xs text-amber-500">
-              El envío por Zernio todavía no está disponible (Fases 2-3 del
-              plan multicanal). Puedes guardar y dejar todo listo, pero los
-              mensajes seguirán saliendo por YCloud o Kapso.
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={connecting || !znApiKey.trim()}
+                onClick={() => handleConnect("instagram")}
+                aria-label="Conectar cuenta de Instagram con Zernio"
+              >
+                Conectar Instagram
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={connecting || !znApiKey.trim()}
+                onClick={() => handleConnect("facebook")}
+                aria-label="Conectar página de Facebook con Zernio"
+              >
+                Conectar Facebook
+              </Button>
+              <p className="text-xs text-muted-foreground">
+                Escribe primero la API Key; el dueño del negocio autoriza en
+                la pantalla de Instagram/Facebook y la cuenta queda conectada.
+              </p>
+            </div>
           </>
         )}
 

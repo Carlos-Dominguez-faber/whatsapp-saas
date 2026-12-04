@@ -14,7 +14,9 @@ const ALLOWED_MEDIA_HOST: Record<WhatsAppProvider, string> = {
   kapso: "api.kapso.ai",
   // Pending their connectors (Fases 2-3) — confirm against the real APIs.
   conecta: "api.conecta.tecnolink.net",
-  zernio: "api.zernio.com",
+  // Zernio uses a suffix allowlist (ZERNIO_MEDIA_SUFFIXES) — IG/FB media
+  // arrives on Meta's shared CDNs, not one fixed host.
+  zernio: "cdninstagram.com",
 };
 const BUCKET = "whatsapp-media";
 
@@ -91,13 +93,30 @@ export interface DownloadAndStoreOptions {
 /**
  * SEC-08: Validates that the URL host is exactly the provider's media host.
  * Returns false on any parse error.
+ *
+ * Zernio exception: Instagram/Facebook attachments arrive as DIRECT platform
+ * CDN links (scontent.cdninstagram.com, *.fbcdn.net, …), not a single host —
+ * so for zernio the check is a suffix allowlist instead of an exact match.
  */
+const ZERNIO_MEDIA_SUFFIXES = [
+  "cdninstagram.com",
+  "fbcdn.net",
+  "instagram.com",
+];
+
 export function validateMediaUrl(
   provider: WhatsAppProvider,
   url: string,
 ): boolean {
   try {
-    return new URL(url).hostname === ALLOWED_MEDIA_HOST[provider];
+    const hostname = new URL(url).hostname;
+    if (provider === "zernio") {
+      return ZERNIO_MEDIA_SUFFIXES.some(
+        (suffix) =>
+          hostname === suffix || hostname.endsWith(`.${suffix}`),
+      );
+    }
+    return hostname === ALLOWED_MEDIA_HOST[provider];
   } catch {
     return false;
   }

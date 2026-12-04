@@ -7,6 +7,11 @@ import {
   listAllPhoneNumbers,
   rankKapsoNumbers,
 } from "@/features/inbox/services/kapso-client";
+import {
+  listAccounts,
+  ZernioError,
+  ZERNIO_DM_PLATFORMS,
+} from "@/features/inbox/services/zernio-client";
 import { decryptCredentials } from "@/shared/lib/integration-secrets";
 import {
   isWhatsAppProvider,
@@ -111,14 +116,16 @@ export async function POST(
     });
   }
 
-  // Conecta/Zernio get their test with their connectors (Fases 2-3); without
-  // this guard they would fall into the Kapso test and fail confusingly.
-  if (provider === "conecta" || provider === "zernio") {
+  // Conecta gets its test with its connector (Fase 3); without this guard it
+  // would fall into the Kapso test and fail confusingly.
+  if (provider === "conecta") {
     return NextResponse.json({
       ok: false,
-      error: `La prueba de conexión de ${label} estará disponible con su conector (Fases 2-3).`,
+      error: `La prueba de conexión de ${label} estará disponible con su conector (Fase 3).`,
     });
   }
+
+  if (provider === "zernio") return testZernio(apiKey);
 
   if (provider === "ycloud") return testYCloud(apiKey);
 
@@ -129,8 +136,45 @@ export async function POST(
   return testKapso(apiKey, config, Boolean(typedKey));
 }
 
-async function testYCloud(apiKey: string) {
+// Zernio: listing the connected accounts proves the key AND returns the
+// Instagram/Facebook accounts to pick the Account ID from (the same trick as
+// Kapso's number list). With exactly one connected DM account and nothing
+// configured yet, the caller can auto-fill it.
+async function testZernio(apiKey: string) {
   try {
+    const accounts = await listAccounts(apiKey);
+    const dmAccounts = accounts.filter((a) =>
+      (ZERNIO_DM_PLATFORMS as readonly string[]).includes(a.platform),
+    );
+    if (dmAccounts.length === 0) {
+      return NextResponse.json({
+        ok: true,
+        provider: "zernio",
+        accounts: [],
+        warnings: [
+          "La API Key funciona, pero no hay cuentas de Instagram o Facebook conectadas — usa «Conectar con Zernio»",
+        ],
+      });
+    }
+    return NextResponse.json({
+      ok: true,
+      provider: "zernio",
+      accounts: dmAccounts,
+    });
+  } catch (err) {
+    console.error(
+      "[integrations/test] Zernio fetch error:",
+      err instanceof Error ? err.message : "unknown",
+    );
+    const denied = err instanceof ZernioError && (err.status === 401 || err.status === 403);
+    return NextResponse.json({
+      ok: false,
+      error: denied ? "API Key inválida o sin acceso" : "No se pudo conectar con Zernio",
+    });
+  }
+}
+
+async function testYCloud(apiKey: string) {  try {
     const res = await fetch("https://api.ycloud.com/v2/balance", {
       headers: { "X-API-Key": apiKey },
     });

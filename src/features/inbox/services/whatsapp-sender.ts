@@ -5,6 +5,7 @@
 
 import * as ycloud from "./ycloud-client";
 import * as kapso from "./kapso-client";
+import * as zernio from "./zernio-client";
 import {
   WHATSAPP_PROVIDER_LABELS,
   whatsappApiKey,
@@ -69,14 +70,13 @@ export function whatsappSender(
   const live = Boolean(apiKey && apiKey !== "placeholder");
   const label = WHATSAPP_PROVIDER_LABELS[provider];
 
-  // Conecta and Zernio are Phase 1 only: saved and selectable, but sending
-  // lands with their connectors (Fases 2-3 of BLUEPRINT-ampliacion-multicanal).
-  // WhatsAppConfigError (not a throw) so dispatch records it like any other
-  // config gap instead of crashing the buffer.
-  if (provider === "conecta" || provider === "zernio") {
+  // Conecta is Phase 1 only: its connector lands in Fase 3 of
+  // BLUEPRINT-ampliacion-multicanal. WhatsAppConfigError (not a throw) so
+  // dispatch records it like any other config gap instead of crashing.
+  if (provider === "conecta") {
     const notReady = (): never => {
       throw new WhatsAppConfigError(
-        `${label} todavía no puede enviar mensajes: su conector está en construcción (Fases 2-3). Usa YCloud o Kapso mientras tanto.`,
+        `${label} todavía no puede enviar mensajes: su conector está en construcción (Fase 3). Usa YCloud o Kapso mientras tanto.`,
       );
     };
     return {
@@ -88,6 +88,39 @@ export function whatsappSender(
       },
       async sendTemplate(): Promise<SendResult> {
         return notReady();
+      },
+    };
+  }
+
+  if (provider === "zernio") {
+    const configuredAccount = (config.zernio_account_id as string) ?? "";
+    const accountId = () =>
+      requireSenderId(configuredAccount, "el Account ID", label);
+    return {
+      provider,
+      label,
+      live,
+      async sendText(to, body) {
+        const sent = await zernio.sendText({
+          apiKey,
+          accountId: accountId(),
+          // `to` is the contact's platform id, exactly what the Zernio
+          // webhook stores as the sender id and processInbound keeps as
+          // the contact's phone. normalizePhone stored it E.164-style with
+          // a leading '+', which the Zernio API does not expect.
+          participantId: to.replace(/^\+/, ""),
+          body,
+        });
+        // Zernio's messageId is what message.sent/delivered/read come back
+        // keyed by — store it where Kapso would store the wamid.
+        return { wamid: sent.messageId };
+      },
+      async sendTemplate() {
+        // Instagram/Facebook DMs have no template system — Meta's 24 h
+        // window applies instead (the contact must have written first).
+        throw new WhatsAppConfigError(
+          `${label} no usa plantillas: en Instagram/Facebook solo se puede escribir dentro de la ventana de 24 h después de que el contacto escribió. Responde desde el inbox.`,
+        );
       },
     };
   }
