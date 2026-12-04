@@ -69,6 +69,29 @@ export function whatsappSender(
   const live = Boolean(apiKey && apiKey !== "placeholder");
   const label = WHATSAPP_PROVIDER_LABELS[provider];
 
+  // Conecta and Zernio are Phase 1 only: saved and selectable, but sending
+  // lands with their connectors (Fases 2-3 of BLUEPRINT-ampliacion-multicanal).
+  // WhatsAppConfigError (not a throw) so dispatch records it like any other
+  // config gap instead of crashing the buffer.
+  if (provider === "conecta" || provider === "zernio") {
+    const notReady = (): never => {
+      throw new WhatsAppConfigError(
+        `${label} todavía no puede enviar mensajes: su conector está en construcción (Fases 2-3). Usa YCloud o Kapso mientras tanto.`,
+      );
+    };
+    return {
+      provider,
+      label,
+      live,
+      async sendText(): Promise<SendResult> {
+        return notReady();
+      },
+      async sendTemplate(): Promise<SendResult> {
+        return notReady();
+      },
+    };
+  }
+
   if (provider === "kapso") {
     const configured = (config.phone_number_id as string | undefined) ?? "";
     const phoneNumberId = () =>

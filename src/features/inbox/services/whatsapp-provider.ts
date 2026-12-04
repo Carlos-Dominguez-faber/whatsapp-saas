@@ -10,12 +10,19 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { decryptCredentials } from "@/shared/lib/integration-secrets";
 
-export const WHATSAPP_PROVIDERS = ["ycloud", "kapso"] as const;
+export const WHATSAPP_PROVIDERS = [
+  "ycloud",
+  "kapso",
+  "conecta",
+  "zernio",
+] as const;
 export type WhatsAppProvider = (typeof WHATSAPP_PROVIDERS)[number];
 
 export const WHATSAPP_PROVIDER_LABELS: Record<WhatsAppProvider, string> = {
   ycloud: "YCloud",
   kapso: "Kapso",
+  conecta: "Conecta",
+  zernio: "Zernio",
 };
 
 /** Thrown (inside the message) when a workspace has no active WhatsApp provider. */
@@ -48,6 +55,24 @@ export const WORKSPACE_WHATSAPP_SETTINGS = [
 const SENDER_ID_KEY: Record<WhatsAppProvider, string> = {
   ycloud: "phone_number", // the E.164 number
   kapso: "phone_number_id", // Meta's phone number id
+  conecta: "conecta_account_id", // Conecta's account id (acc_…)
+  zernio: "zernio_account_id", // Zernio's connected account id
+};
+
+/** What each provider calls its API key, inside the decrypted credentials. */
+const API_KEY_BY_PROVIDER: Record<WhatsAppProvider, string> = {
+  ycloud: "ycloud_api_key",
+  kapso: "kapso_api_key",
+  conecta: "conecta_org_key", // organization key (ck_org_…)
+  zernio: "zernio_api_key",
+};
+
+/** User-facing name of the sender id each provider is missing without. */
+const SENDER_ID_NAME: Record<WhatsAppProvider, string> = {
+  ycloud: "el número de WhatsApp",
+  kapso: "el Phone Number ID",
+  conecta: "el Account ID",
+  zernio: "el Account ID",
 };
 
 function present(value: unknown): boolean {
@@ -72,7 +97,7 @@ export function missingWhatsAppFields(
     missing.push("el Webhook Signing Secret");
   }
   if (!present(config[SENDER_ID_KEY[provider]])) {
-    missing.push(provider === "kapso" ? "el Phone Number ID" : "el número de WhatsApp");
+    missing.push(SENDER_ID_NAME[provider]);
   }
   return missing;
 }
@@ -103,12 +128,12 @@ async function loadActiveRow(
       .maybeSingle();
 
   let { data, error } = await lookup(WHATSAPP_PROVIDERS);
-  // 22P02: the database does not know 'kapso' yet — this code was deployed
-  // before `db push` ran 20260927000000. Keep YCloud workspaces sending
-  // instead of failing every lookup until the migration lands.
+  // 22P02: the database does not know the newest enum value yet — this code
+  // was deployed before `db push` ran the enum migrations. Keep YCloud
+  // workspaces sending instead of failing every lookup until it lands.
   if (error?.code === "22P02") {
     console.error(
-      "[whatsapp] 'kapso' is not in integration_provider yet — run `setup.mjs db-push`",
+      "[whatsapp] a provider is missing from integration_provider — run `setup.mjs db-push`",
     );
     ({ data, error } = await lookup(["ycloud"]));
   }
@@ -176,7 +201,6 @@ export function whatsappApiKey(
   provider: WhatsAppProvider,
   credentials: Record<string, unknown>,
 ): string {
-  const key =
-    provider === "kapso" ? credentials.kapso_api_key : credentials.ycloud_api_key;
+  const key = credentials[API_KEY_BY_PROVIDER[provider]];
   return typeof key === "string" ? key : "";
 }

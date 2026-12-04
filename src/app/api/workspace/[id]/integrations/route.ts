@@ -28,7 +28,7 @@ import { workspaceCountryCode } from "@/features/inbox/services/country-code";
 import { hubSpotTokenFingerprint } from "@/features/inbox/services/hubspot-client";
 
 const IntegrationSchema = z.object({
-  provider: z.enum(["ycloud", "kapso", "openrouter", "highlevel", "caldotcom", "hubspot"]),
+  provider: z.enum(["ycloud", "kapso", "conecta", "zernio", "openrouter", "highlevel", "caldotcom", "hubspot"]),
   enabled: z.boolean().optional(),
   credentials: z.record(z.string(), z.string()).optional(),
   config: z.record(z.string(), z.unknown()).optional(),

@@ -36,3 +36,22 @@ test("a configured Kapso sender still sends", async () => {
   assert.equal(sent.wamid, "wamid.1");
   assert.equal(fetchCalls, 1);
 });
+
+// Fase 1 only: Conecta/Zernio are saved and selectable, but their senders are
+// stubs — nothing may reach the wire until their connectors land (Fases 2-3).
+
+for (const [provider, creds] of [
+  ["conecta", { conecta_org_key: "ck_org_1" }],
+  ["zernio", { zernio_api_key: "sk_1" }],
+] as const) {
+  test(`${provider} refuses to send while its connector is unbuilt`, async () => {
+    fetchCalls = 0;
+    const sender = whatsappSender(provider, creds, {});
+    await assert.rejects(sender.sendText("+15550001111", "hola"), /en construcción/);
+    await assert.rejects(
+      sender.sendTemplate({ to: "+15550001111", templateName: "t" }),
+      /en construcción/,
+    );
+    assert.equal(fetchCalls, 0, "the network is never touched");
+  });
+}

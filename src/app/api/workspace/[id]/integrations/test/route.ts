@@ -111,6 +111,15 @@ export async function POST(
     });
   }
 
+  // Conecta/Zernio get their test with their connectors (Fases 2-3); without
+  // this guard they would fall into the Kapso test and fail confusingly.
+  if (provider === "conecta" || provider === "zernio") {
+    return NextResponse.json({
+      ok: false,
+      error: `La prueba de conexión de ${label} estará disponible con su conector (Fases 2-3).`,
+    });
+  }
+
   if (provider === "ycloud") return testYCloud(apiKey);
 
   const config: KapsoTestConfig = {

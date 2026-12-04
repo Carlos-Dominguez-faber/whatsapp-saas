@@ -36,7 +36,15 @@ import {
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type Provider = "ycloud" | "kapso" | "openrouter" | "highlevel" | "caldotcom" | "hubspot";
+type Provider =
+  | "ycloud"
+  | "kapso"
+  | "conecta"
+  | "zernio"
+  | "openrouter"
+  | "highlevel"
+  | "caldotcom"
+  | "hubspot";
 
 type IntegrationData = {
   provider: Provider;
@@ -136,6 +144,8 @@ function WhatsAppSection({
   workspaceId,
   ycloud,
   kapso,
+  conecta,
+  zernio,
   canEdit,
   onSaved,
   teamEmailReady,
@@ -143,23 +153,27 @@ function WhatsAppSection({
   workspaceId: string;
   ycloud: IntegrationData | undefined;
   kapso: IntegrationData | undefined;
+  conecta: IntegrationData | undefined;
+  zernio: IntegrationData | undefined;
   canEdit: boolean;
   onSaved: () => void;
   /** The server has RESEND_API_KEY and HANDOFF_NOTIFY_FROM. */
   teamEmailReady: boolean;
 }) {
   // The provider this workspace talks through today (at most one is enabled).
-  const active: WhatsAppProviderId | null = kapso?.enabled
-    ? "kapso"
-    : ycloud?.enabled
-      ? "ycloud"
-      : null;
+  const ROW_BY_PROVIDER: Record<
+    WhatsAppProviderId,
+    IntegrationData | undefined
+  > = { ycloud, kapso, conecta, zernio };
+  const active = (Object.keys(ROW_BY_PROVIDER) as WhatsAppProviderId[]).find(
+    (p) => ROW_BY_PROVIDER[p]?.enabled,
+  ) ?? null;
   const [selected, setSelected] = useState<WhatsAppProviderId>(
     active ?? (kapso && !ycloud ? "kapso" : "ycloud"),
   );
   // Workspace-level settings live in the active row (the server carries them
   // over when the provider changes).
-  const settings = (active === "kapso" ? kapso : ycloud)?.config ?? {};
+  const settings = ROW_BY_PROVIDER[active ?? selected]?.config ?? {};
 
   // YCloud credentials
   const [ycApiKey, setYcApiKey] = useState(
@@ -188,6 +202,30 @@ function WhatsAppSection({
   );
   const [kpSecret, setKpSecret] = useState(
     kapso?.credentials?.webhook_signing_secret ?? "",
+  );
+  // Conecta credentials — organization key (ck_org_…) + client id header, and
+  // the account id it sends from (saved after the connect link flow).
+  const [cnOrgKey, setCnOrgKey] = useState(
+    conecta?.credentials?.conecta_org_key ?? "",
+  );
+  const [cnClientId, setCnClientId] = useState(
+    conecta?.credentials?.conecta_client_id ?? "",
+  );
+  const [cnAccountId, setCnAccountId] = useState(
+    (conecta?.config?.conecta_account_id as string | undefined) ?? "",
+  );
+  const [cnSecret, setCnSecret] = useState(
+    conecta?.credentials?.webhook_signing_secret ?? "",
+  );
+  // Zernio credentials — API key (sk_…) + the connected account id.
+  const [znApiKey, setZnApiKey] = useState(
+    zernio?.credentials?.zernio_api_key ?? "",
+  );
+  const [znAccountId, setZnAccountId] = useState(
+    (zernio?.config?.zernio_account_id as string | undefined) ?? "",
+  );
+  const [znSecret, setZnSecret] = useState(
+    zernio?.credentials?.webhook_signing_secret ?? "",
   );
 
   const [bufferSeconds, setBufferSeconds] = useState<number>(
@@ -236,11 +274,24 @@ function WhatsAppSection({
           [kpSecret, "el Webhook Signing Secret"],
           [kpPhoneNumberId, "el Phone Number ID"],
         ]
-      : [
-          [ycApiKey, "la API Key"],
-          [ycSecret, "el Webhook Signing Secret"],
-          [ycPhone, "el número de WhatsApp"],
-        ]
+      : selected === "conecta"
+        ? [
+            [cnOrgKey, "la Organization Key"],
+            [cnClientId, "el Client ID"],
+            [cnSecret, "el Webhook Signing Secret"],
+            [cnAccountId, "el Account ID"],
+          ]
+        : selected === "zernio"
+          ? [
+              [znApiKey, "la API Key"],
+              [znSecret, "el Webhook Signing Secret"],
+              [znAccountId, "el Account ID"],
+            ]
+          : [
+              [ycApiKey, "la API Key"],
+              [ycSecret, "el Webhook Signing Secret"],
+              [ycPhone, "el número de WhatsApp"],
+            ]
   )
     .filter(([value]) => !value.trim())
     .map(([, what]) => what);
@@ -266,6 +317,14 @@ function WhatsAppSection({
   }
 
   async function handleTest() {
+    // The test endpoint only knows YCloud and Kapso for now; Conecta/Zernio
+    // get theirs with their connectors (Fases 2-3).
+    if (selected === "conecta" || selected === "zernio") {
+      toast.info(
+        `La prueba de conexión de ${label} estará disponible con su conector (Fases 2-3). Por ahora guarda y activa.`,
+      );
+      return;
+    }
     setTesting(true);
     try {
       // What is on screen, saved or not: the server falls back to the stored
@@ -354,14 +413,39 @@ function WhatsAppSection({
               ...shared,
             },
           }
-        : {
-            provider: "ycloud",
-            credentials: {
-              ycloud_api_key: ycApiKey,
-              webhook_signing_secret: ycSecret,
-            },
-            config: { phone_number: ycPhone, ...shared },
-          };
+        : selected === "conecta"
+          ? {
+              provider: "conecta",
+              credentials: {
+                conecta_org_key: cnOrgKey,
+                conecta_client_id: cnClientId,
+                webhook_signing_secret: cnSecret,
+              },
+              config: {
+                conecta_account_id: cnAccountId.trim(),
+                ...shared,
+              },
+            }
+          : selected === "zernio"
+            ? {
+                provider: "zernio",
+                credentials: {
+                  zernio_api_key: znApiKey,
+                  webhook_signing_secret: znSecret,
+                },
+                config: {
+                  zernio_account_id: znAccountId.trim(),
+                  ...shared,
+                },
+              }
+            : {
+                provider: "ycloud",
+                credentials: {
+                  ycloud_api_key: ycApiKey,
+                  webhook_signing_secret: ycSecret,
+                },
+                config: { phone_number: ycPhone, ...shared },
+              };
     try {
       const res = await fetch(`/api/workspace/${workspaceId}/integrations`, {
         method: "PUT",
@@ -398,7 +482,7 @@ function WhatsAppSection({
   return (
     <Section
       title="WhatsApp"
-      description="Conecta tu número de WhatsApp Business con YCloud o con Kapso (Kapso funciona en Estados Unidos)."
+      description="Conecta WhatsApp con YCloud, Kapso o Conecta, e Instagram/Facebook con Zernio (Conecta y Zernio están en construcción: se guardan pero aún no envían)."
       defaultOpen
     >
       <div className="grid gap-4">
@@ -457,7 +541,7 @@ function WhatsAppSection({
               />
             </div>
           </>
-        ) : (
+        ) : selected === "kapso" ? (
           <>
             <div className="space-y-2">
               <Label htmlFor="kapso-api-key">API Key</Label>
@@ -531,6 +615,116 @@ function WhatsAppSection({
                 autoComplete="off"
               />
             </div>
+          </>
+        ) : selected === "conecta" ? (
+          <>
+            <div className="space-y-2">
+              <Label htmlFor="conecta-org-key">Organization Key</Label>
+              <Input
+                id="conecta-org-key"
+                type="password"
+                placeholder="ck_org_..."
+                value={cnOrgKey}
+                onChange={(e) => setCnOrgKey(e.target.value)}
+                autoComplete="off"
+              />
+              <p className="text-xs text-muted-foreground">
+                La clave de organización de Conecta (Tecnolink). WhatsApp con
+                factura en Bs. y soporte local.
+              </p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="conecta-client-id">Client ID</Label>
+              <Input
+                id="conecta-client-id"
+                type="password"
+                placeholder="cli_..."
+                value={cnClientId}
+                onChange={(e) => setCnClientId(e.target.value)}
+                autoComplete="off"
+              />
+              <p className="text-xs text-muted-foreground">
+                Va en el encabezado Conecta-Client de cada llamada a la API.
+              </p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="conecta-account-id">Account ID</Label>
+              <Input
+                id="conecta-account-id"
+                placeholder="acc_..."
+                value={cnAccountId}
+                onChange={(e) => setCnAccountId(e.target.value)}
+                autoComplete="off"
+              />
+              <p className="text-xs text-muted-foreground">
+                La cuenta de WhatsApp conectada (acc_…). Aparece al autorizar el
+                enlace de conexión; por ahora se pega a mano.
+              </p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="conecta-secret">Webhook Signing Secret</Label>
+              <Input
+                id="conecta-secret"
+                type="password"
+                placeholder="whsec_..."
+                value={cnSecret}
+                onChange={(e) => setCnSecret(e.target.value)}
+                autoComplete="off"
+              />
+            </div>
+            <p className="text-xs text-amber-500">
+              El envío por Conecta todavía no está disponible (Fases 2-3 del
+              plan multicanal). Puedes guardar y dejar todo listo, pero los
+              mensajes seguirán saliendo por YCloud o Kapso.
+            </p>
+          </>
+        ) : (
+          <>
+            <div className="space-y-2">
+              <Label htmlFor="zernio-api-key">API Key</Label>
+              <Input
+                id="zernio-api-key"
+                type="password"
+                placeholder="sk_..."
+                value={znApiKey}
+                onChange={(e) => setZnApiKey(e.target.value)}
+                autoComplete="off"
+              />
+              <p className="text-xs text-muted-foreground">
+                Clave del perfil de Zernio: Instagram y Facebook DMs (2 cuentas
+                gratis, 10.000 mensajes/mes incluidos).
+              </p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="zernio-account-id">Account ID</Label>
+              <Input
+                id="zernio-account-id"
+                placeholder="Cuenta conectada de Instagram o Facebook"
+                value={znAccountId}
+                onChange={(e) => setZnAccountId(e.target.value)}
+                autoComplete="off"
+              />
+              <p className="text-xs text-muted-foreground">
+                La cuenta conectada (llega al terminar el OAuth de Zernio); por
+                ahora se pega a mano.
+              </p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="zernio-secret">Webhook Signing Secret</Label>
+              <Input
+                id="zernio-secret"
+                type="password"
+                placeholder="whsec_..."
+                value={znSecret}
+                onChange={(e) => setZnSecret(e.target.value)}
+                autoComplete="off"
+              />
+            </div>
+            <p className="text-xs text-amber-500">
+              El envío por Zernio todavía no está disponible (Fases 2-3 del
+              plan multicanal). Puedes guardar y dejar todo listo, pero los
+              mensajes seguirán saliendo por YCloud o Kapso.
+            </p>
           </>
         )}
 
@@ -1704,6 +1898,8 @@ export function IntegrationsTab({
 
   const ycloud = findIntegration(integrations, "ycloud");
   const kapso = findIntegration(integrations, "kapso");
+  const conecta = findIntegration(integrations, "conecta");
+  const zernio = findIntegration(integrations, "zernio");
   const openrouter = findIntegration(integrations, "openrouter");
   const highlevel = findIntegration(integrations, "highlevel");
   const hubspot = findIntegration(integrations, "hubspot");
@@ -1722,10 +1918,12 @@ export function IntegrationsTab({
     <div className="space-y-6">
       <WhatsAppSection
         // Remount when the active provider changes so the form reloads it.
-        key={`${ycloud?.enabled ?? "-"}:${kapso?.enabled ?? "-"}`}
+        key={`${ycloud?.enabled ?? "-"}:${kapso?.enabled ?? "-"}:${conecta?.enabled ?? "-"}:${zernio?.enabled ?? "-"}`}
         workspaceId={workspaceId}
         ycloud={ycloud}
         kapso={kapso}
+        conecta={conecta}
+        zernio={zernio}
         canEdit={canEdit}
         onSaved={refresh}
         teamEmailReady={teamEmailReady}

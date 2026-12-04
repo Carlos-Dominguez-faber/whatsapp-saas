@@ -39,7 +39,8 @@ interface WizardState {
   businessName: string;
   industry: string;
   description: string;
-  whatsappProvider: WhatsAppProviderId;
+  // Onboarding only offers YCloud/Kapso (Conecta/Zernio live in Settings).
+  whatsappProvider: Extract<WhatsAppProviderId, "ycloud" | "kapso">;
   whatsappApiKey: string;
   whatsappPhone: string;
   whatsappSigningSecret: string;
@@ -285,8 +286,9 @@ function Step3({
               if (p === provider) return;
               // Keys, secrets and Meta ids belong to one provider: never send
               // YCloud's key to Kapso's test (or the other way around).
+              // Only "ycloud"/"kapso" are rendered (see providers below).
               onChange({
-                whatsappProvider: p,
+                whatsappProvider: p as "ycloud" | "kapso",
                 whatsappApiKey: "",
                 whatsappSigningSecret: "",
                 kapsoPhoneNumberId: "",
@@ -294,6 +296,9 @@ function Step3({
               });
             }}
             labelledBy="onboarding-provider-label"
+            // Onboarding only fills YCloud/Kapso fields; Conecta/Zernio are
+            // configured in Settings (their connectors are Fases 2-3).
+            providers={["ycloud", "kapso"]}
           />
           <p className="text-xs text-muted-foreground">
             Si tu número o tus clientes están en Estados Unidos, usa Kapso

@@ -12,6 +12,9 @@ function svc() {
 const ALLOWED_MEDIA_HOST: Record<WhatsAppProvider, string> = {
   ycloud: "api.ycloud.com",
   kapso: "api.kapso.ai",
+  // Pending their connectors (Fases 2-3) — confirm against the real APIs.
+  conecta: "api.conecta.tecnolink.net",
+  zernio: "api.zernio.com",
 };
 const BUCKET = "whatsapp-media";
 

@@ -5,13 +5,18 @@ import { Label } from "@/components/ui/label";
 
 // Shared by Settings → Integraciones and the onboarding wizard.
 
-export type WhatsAppProviderId = "ycloud" | "kapso";
+export type WhatsAppProviderId = "ycloud" | "kapso" | "conecta" | "zernio";
 
-const OPTIONS: readonly WhatsAppProviderId[] = ["ycloud", "kapso"];
-
-export const WHATSAPP_LABEL: Record<WhatsAppProviderId, string> = {
+const OPTIONS: readonly WhatsAppProviderId[] = [
+  "ycloud",
+  "kapso",
+  "conecta",
+  "zernio",
+];export const WHATSAPP_LABEL: Record<WhatsAppProviderId, string> = {
   ycloud: "YCloud",
   kapso: "Kapso",
+  conecta: "Conecta",
+  zernio: "Zernio",
 };
 
 /**
@@ -24,12 +29,15 @@ export function WhatsAppProviderPicker({
   onChange,
   active = null,
   labelledBy,
+  providers = OPTIONS,
 }: {
   value: WhatsAppProviderId;
   onChange: (provider: WhatsAppProviderId) => void;
   /** The provider the workspace uses today, tagged "activo". */
   active?: WhatsAppProviderId | null;
   labelledBy: string;
+  /** Subset to show (the onboarding wizard only offers YCloud/Kapso). */
+  providers?: readonly WhatsAppProviderId[];
 }) {
   const buttons = useRef<Array<HTMLButtonElement | null>>([]);
 
@@ -42,8 +50,8 @@ export function WhatsAppProviderPicker({
           : 0;
     if (!step) return;
     e.preventDefault();
-    const next = (index + step + OPTIONS.length) % OPTIONS.length;
-    onChange(OPTIONS[next]);
+    const next = (index + step + providers.length) % providers.length;
+    onChange(providers[next]);
     buttons.current[next]?.focus();
   }
 
@@ -53,7 +61,7 @@ export function WhatsAppProviderPicker({
       aria-labelledby={labelledBy}
       className="inline-flex w-fit rounded-md border border-input p-0.5"
     >
-      {OPTIONS.map((p, i) => (
+      {providers.map((p, i) => (
         <button
           key={p}
           ref={(el) => {
