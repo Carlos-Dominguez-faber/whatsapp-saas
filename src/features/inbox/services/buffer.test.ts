@@ -3,6 +3,8 @@ import { test, mock } from "node:test";
 
 process.env.NEXT_PUBLIC_SUPABASE_URL = "https://fake.supabase.co";
 process.env.SUPABASE_SERVICE_ROLE_KEY = "fake-service-key";
+// Don't wait between multi-bubble sends in the tests.
+process.env.WA_BUBBLE_DELAY_MS = "0";
 
 // processNextBatch() wiring: which guard runs when, what a retry keeps, and
 // where the turn's reservation ends up. Every collaborator is faked; the
@@ -286,14 +288,17 @@ mock.module("./openrouter.ts", {
 
 let dispatchError: Error | null = null;
 let dispatchResult: Row = { ok: true };
+/** Per-call override: (args, zero-based call index) → the result for that send. */
+let dispatchResultFor: ((opts: Row, index: number) => Row) | null = null;
 const dispatchArgs: Row[] = [];
 mock.module("./dispatch.ts", {
   exports: {
     dispatchText: async (opts: Row) => {
+      const index = dispatchArgs.length;
       calls.push("dispatch");
       dispatchArgs.push(opts);
       if (dispatchError) throw dispatchError;
-      return dispatchResult;
+      return dispatchResultFor ? dispatchResultFor(opts, index) : dispatchResult;
     },
     dispatchTemplate: async () => ({ ok: true }),
   },
@@ -343,9 +348,8 @@ mock.module("./highlevel-client.ts", {
   },
 });
 
-const { processNextBatch, upsertBatch, reconcileOrphanedMessages, hasTimeToClaim } = await import(
-  "./buffer.ts"
-);
+const { processNextBatch, upsertBatch, reconcileOrphanedMessages, hasTimeToClaim, splitIntoBubbles } =
+  await import("./buffer.ts");
 
 // ── fixtures ─────────────────────────────────────────────────────────────────
 
@@ -404,6 +408,7 @@ function reset(meta: Row = {}) {
   modelPolicyArgs.length = 0;
   dispatchError = null;
   dispatchResult = { ok: true };
+  dispatchResultFor = null;
   dispatchArgs.length = 0;
   generated = { text: "¡Hola!" };
   toolsRun.length = 0;
@@ -1527,4 +1532,136 @@ test("a retry owing a handoff after a write still tells the team to check the wr
   assert.deepEqual(transitions, [{ to: "handoff_pending", trigger: "tool_unsent:agent_stuck" }]);
   const note = notes().find((n) => (n.meta as Row).reason === "write_tool_unfinished");
   assert.match(String(note?.body), /schedule_highlevel/);
+});
+
+// ── multi-bubble replies ──────────────────────────────────────────────────────
+
+test("splitIntoBubbles splits on blank lines, trims, drops empties and caps at 4", () => {
+  // No blank line: one bubble, the ORIGINAL text, untouched (byte-for-byte).
+  assert.deepEqual(splitIntoBubbles("  hola\ncomo estas  "), ["  hola\ncomo estas  "]);
+  // Blank line(s) between thoughts → separate, trimmed bubbles; empties dropped.
+  assert.deepEqual(splitIntoBubbles("uno\n\ndos\n\n   \n\ntres"), ["uno", "dos", "tres"]);
+  // A line of only whitespace still counts as a blank-line break.
+  assert.deepEqual(splitIntoBubbles("a\n \nb"), ["a", "b"]);
+  // More than 4 thoughts: the overflow folds back onto the 4th (no text lost).
+  assert.deepEqual(splitIntoBubbles("1\n\n2\n\n3\n\n4\n\n5\n\n6"), ["1", "2", "3", "4\n\n5\n\n6"]);
+});
+
+test("(a) a blank-line reply is sent as N separate messages, in order, each tagged", async () => {
+  reset();
+  generated = { text: "Hola, buenas.\n\nTe miro el hueco.\n\nAhora te digo." };
+  const result = await processNextBatch();
+  assert.equal(result.processed, true);
+  assert.equal(dispatchArgs.length, 3, "one message per bubble");
+  assert.deepEqual(
+    dispatchArgs.map((d) => d.body),
+    ["Hola, buenas.", "Te miro el hueco.", "Ahora te digo."],
+  );
+  assert.deepEqual(dispatchArgs[0].meta, { batch_id: "batch_1", part_index: 0, parts_total: 3 });
+  assert.deepEqual(dispatchArgs[1].meta, { batch_id: "batch_1", part_index: 1, parts_total: 3 });
+  assert.deepEqual(dispatchArgs[2].meta, { batch_id: "batch_1", part_index: 2, parts_total: 3 });
+  assert.equal(batchRow().status, "processed");
+});
+
+test("(c) a single-bubble reply still sends exactly one message, meta unchanged", async () => {
+  reset();
+  generated = { text: "Hola, una sola cosa." };
+  const result = await processNextBatch();
+  assert.equal(result.processed, true);
+  assert.equal(dispatchArgs.length, 1);
+  assert.equal(dispatchArgs[0].body, "Hola, una sola cosa.");
+  // No part fields — byte-for-byte as before the feature.
+  assert.deepEqual(dispatchArgs[0].meta, { batch_id: "batch_1" });
+});
+
+test("(b) a retry after a partial send resumes only the missing bubbles — no duplicates", async () => {
+  // Bubble 0 of a 3-bubble reply already went out before the worker died.
+  reset({ retry_count: 1, pending_reply: "uno\n\ndos\n\ntres" });
+  tables.messages.push({
+    id: "out_0",
+    workspace_id: "ws_1",
+    conversation_id: "conv_1",
+    direction: "out",
+    status: "sent",
+    meta: { batch_id: "batch_1", part_index: 0, parts_total: 3 },
+  });
+  const result = await processNextBatch();
+  assert.equal(result.processed, true);
+  // The model is never called again; only the two missing bubbles go out.
+  assert.ok(!calls.includes("generate"));
+  assert.equal(dispatchArgs.length, 2, "only the missing bubbles");
+  assert.deepEqual(
+    dispatchArgs.map((d) => d.body),
+    ["dos", "tres"],
+  );
+  assert.deepEqual(dispatchArgs[0].meta, { batch_id: "batch_1", part_index: 1, parts_total: 3 });
+  assert.deepEqual(dispatchArgs[1].meta, { batch_id: "batch_1", part_index: 2, parts_total: 3 });
+  assert.equal(batchRow().status, "processed");
+});
+
+test("all bubbles already on record: a retry sends nothing and just closes the batch", async () => {
+  reset({ retry_count: 1, pending_reply: "uno\n\ndos" });
+  for (const i of [0, 1]) {
+    tables.messages.push({
+      id: `out_${i}`,
+      workspace_id: "ws_1",
+      conversation_id: "conv_1",
+      direction: "out",
+      status: "sent",
+      meta: { batch_id: "batch_1", part_index: i, parts_total: 2 },
+    });
+  }
+  const result = await processNextBatch();
+  assert.equal(result.processed, true);
+  assert.ok(!calls.includes("dispatch"), "nothing re-sent");
+  assert.equal(batchRow().status, "processed");
+});
+
+test("a bubble left 'queued' by a dead worker is marked unconfirmed and never re-sent", async () => {
+  reset({ retry_count: 1, pending_reply: "uno\n\ndos\n\ntres" });
+  const queuedRow: Row = {
+    id: "out_1",
+    workspace_id: "ws_1",
+    conversation_id: "conv_1",
+    direction: "out",
+    status: "queued",
+    meta: { batch_id: "batch_1", part_index: 1, parts_total: 3 },
+  };
+  tables.messages.push(
+    {
+      id: "out_0",
+      workspace_id: "ws_1",
+      conversation_id: "conv_1",
+      direction: "out",
+      status: "sent",
+      meta: { batch_id: "batch_1", part_index: 0, parts_total: 3 },
+    },
+    queuedRow,
+  );
+  const result = await processNextBatch();
+  assert.equal(result.processed, true);
+  // Bubble 1 may have left: it's marked unconfirmed, not sent again. Only
+  // bubble 2 (never attempted) goes out.
+  assert.equal(queuedRow.status, "failed");
+  assert.match(String(queuedRow.error_message), /confirmar el envío/);
+  assert.deepEqual(
+    dispatchArgs.map((d) => d.body),
+    ["tres"],
+  );
+});
+
+test("a retryable failure mid-reply re-queues with the text; the retry skips the sent bubbles", async () => {
+  reset();
+  generated = { text: "uno\n\ndos\n\ntres" };
+  // Bubble 0 goes out; bubble 1 is refused for a reason that clears (a rate
+  // limit): nothing left for it, so the batch is re-queued to resume.
+  dispatchResultFor = (_opts, index) =>
+    index === 0 ? { ok: true } : { ok: false, retryable: true, errorCode: "SEND_FAILED" };
+  const result = await processNextBatch();
+  assert.equal(result.processed, false, "re-queued, not a dead letter");
+  assert.equal(dispatchArgs.length, 2, "bubble 0 sent, bubble 1 refused — bubble 2 not attempted");
+  assert.equal(dispatchArgs[1].recordRetryableFailure, false, "not the last attempt: left re-sendable");
+  const retry = batchUpdates().at(-1)!;
+  assert.equal(retry.status, "buffering");
+  assert.equal((retry.meta as Row).pending_reply, "uno\n\ndos\n\ntres", "text kept for the resume");
 });
