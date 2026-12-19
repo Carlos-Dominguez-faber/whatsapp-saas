@@ -5,7 +5,7 @@ import {
   isMissingFunctionError,
   reportMissingFunctionOnce,
 } from "@/shared/lib/db-errors";
-import { dispatchText, dispatchTemplate } from "./dispatch";
+import { dispatchText, dispatchTemplate, type DispatchResult } from "./dispatch";
 import { UNCONFIRMED_SEND_ERROR } from "./whatsapp-errors";
 import { decide, applyTransition } from "./decision-engine";
 import {
@@ -81,6 +81,56 @@ function retryBackoffMs(retry: number, errorMsg: string): number {
 // A batch whose reply went out but that couldn't be closed: its next attempt
 // only finds the send and closes it.
 const CLOSE_RETRY_MS = 30_000;
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Multi-bubble replies
+// The agent's reply is delivered as SEPARATE WhatsApp messages — one thought
+// per bubble — so it reads like a person typing instead of one wall of text.
+// The model separates thoughts with a blank line (handled by the prompt); the
+// send side splits on those blank lines here.
+// ──────────────────────────────────────────────────────────────────────────────
+
+/** At most this many bubbles; the overflow is folded back into the last one. */
+const MAX_BUBBLES = 4;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * The pause between a reply's bubbles so they arrive naturally (~900 ms).
+ * WA_BUBBLE_DELAY_MS overrides it — the tests set 0 so they don't wait.
+ */
+function bubbleDelayMs(): number {
+  const raw = process.env.WA_BUBBLE_DELAY_MS;
+  if (raw == null) return 900;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 900;
+}
+
+/**
+ * Splits a reply into the separate WhatsApp bubbles it should be sent as, on
+ * blank lines (one or more empty lines between thoughts). Each bubble is
+ * trimmed and empty ones are dropped, capped at MAX_BUBBLES — any overflow is
+ * folded back onto the last bubble so none of the model's text is lost.
+ *
+ * A reply with no blank-line break (one thought) comes back as the ORIGINAL
+ * text, unchanged, so a single-bubble send is byte-for-byte what it was before
+ * this feature: no trim, same body, same meta.
+ */
+export function splitIntoBubbles(text: string): string[] {
+  const parts = text
+    .split(/\n\s*\n/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  // One thought (or a reply that is only whitespace): send it exactly as-is.
+  if (parts.length <= 1) return [text];
+  if (parts.length <= MAX_BUBBLES) return parts;
+  return [
+    ...parts.slice(0, MAX_BUBBLES - 1),
+    parts.slice(MAX_BUBBLES - 1).join("\n\n"),
+  ];
+}
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Internal types
@@ -704,7 +754,9 @@ export async function processNextBatch(): Promise<ProcessBatchResult> {
     // (a lost checkpoint included): never send twice.
     const pendingHandoff = pendingHandoffOf(batch.meta);
     const earlierSend =
-      retryCount > 0 || pendingReply ? await settleEarlierSend(supabase, batch) : null;
+      retryCount > 0 || pendingReply
+        ? await settleEarlierSend(supabase, batch, pendingReply)
+        : null;
     if (earlierSend) {
       progress.replySent = true;
       // The worker that sent the reply died before handing off (or the
@@ -1368,43 +1420,75 @@ async function deliverReply(
     return "skipped";
   }
 
-  // ── Dispatch via single exit point (SEC-04) ──
-  const dispatchResult = await dispatchText({
-    workspaceId: batch.workspace_id,
-    conversationId: batch.conversation_id,
-    body: text,
-    // AI-generated: no senderUserId
-    recordRetryableFailure: isLastAttempt,
-    // A reply blocked by the 24h window or an opt-out stays visible.
-    noteWhenBlocked: true,
-    // Lets a retry see that this batch's reply already left.
-    meta: { batch_id: batch.id },
-  });
+  // ── Split into bubbles and send each as its own message (SEC-04) ──
+  // One thought per bubble, in order, with a short pause between them. A
+  // single-bubble reply is sent exactly as before: same body, `meta`
+  // { batch_id } with no part fields.
+  const parts = splitIntoBubbles(text);
+  const multi = parts.length > 1;
 
-  if (!dispatchResult.ok) {
-    if (dispatchResult.retryable && !isLastAttempt) {
-      // Nothing left (a rate limit, or the database before the send):
-      // sending the same text again can't duplicate it.
-      throw new Error(`dispatchText not sent: ${dispatchResult.errorCode}`);
+  // Parts an earlier attempt already put on record (a worker that died
+  // mid-reply): never sent again. A part left 'queued' is marked unconfirmed
+  // here too — it may have reached the contact.
+  const alreadySent = new Set(
+    (await scanSentParts(supabase, batch)).map((p) => p.partIndex),
+  );
+
+  let lastResult: DispatchResult = { ok: true };
+  let dispatchedAny = false;
+  for (let i = 0; i < parts.length; i++) {
+    if (alreadySent.has(i)) continue; // a previous attempt sent this bubble
+    // Pause between the bubbles that actually go out — not before the first,
+    // and not when resuming (the earlier bubbles already arrived).
+    if (dispatchedAny) await sleep(bubbleDelayMs());
+
+    const dispatchResult = await dispatchText({
+      workspaceId: batch.workspace_id,
+      conversationId: batch.conversation_id,
+      body: parts[i],
+      // AI-generated: no senderUserId
+      recordRetryableFailure: isLastAttempt,
+      // A reply blocked by the 24h window or an opt-out stays visible.
+      noteWhenBlocked: true,
+      // Lets a retry see which of this batch's bubbles already left.
+      meta: multi
+        ? { batch_id: batch.id, part_index: i, parts_total: parts.length }
+        : { batch_id: batch.id },
+    });
+    lastResult = dispatchResult;
+
+    if (!dispatchResult.ok) {
+      if (dispatchResult.retryable && !isLastAttempt) {
+        // Nothing left for this bubble (a rate limit, or the database before
+        // the send): the bubbles before it already went out and a retry's
+        // scan skips them, so sending the rest again can't duplicate them.
+        throw new Error(`dispatchText not sent: ${dispatchResult.errorCode}`);
+      }
+      // Anything else — the number, the 24 h window, or a failure where the
+      // message may have left — is final and visible in the thread. Stop: a
+      // person takes over from here rather than sending more bubbles.
+      console.error("[buffer] dispatchText failed:", dispatchResult.errorCode);
+      break;
     }
-    // Anything else — the number, the 24 h window, or a failure where the
-    // message may have left — is final and visible in the thread. Sending
-    // again could reach the customer twice.
-    console.error("[buffer] dispatchText failed:", dispatchResult.errorCode);
+    dispatchedAny = true;
   }
+  // Something reached the contact if a bubble went out now or on an earlier
+  // attempt: the handoff then skips the generic acknowledgement.
+  const anySent = dispatchedAny || alreadySent.size > 0;
 
   progress.replySent = true;
   // A person was asked for: hand off now that the reply was sent (tool:, no
   // generic acknowledgement) or definitively wasn't (tool_unsent:, the
-  // contact gets the acknowledgement). Before closing the batch, so a worker
-  // that dies here leaves it to a retry that still hands off.
+  // contact gets the acknowledgement). After the LAST bubble, and before
+  // closing the batch, so a worker that dies here leaves it to a retry that
+  // still hands off.
   if (handoffReason) {
     const outcome = await handOffOrRequeue(
       supabase,
       batch,
-      dispatchResult.ok ? `tool:${handoffReason}` : `tool_unsent:${handoffReason}`,
+      anySent ? `tool:${handoffReason}` : `tool_unsent:${handoffReason}`,
       handoffReason,
-      dispatchResult.ok ? "sent" : "unsent",
+      anySent ? "sent" : "unsent",
     );
     if (outcome === "requeued") return "requeued";
   }
@@ -1412,17 +1496,28 @@ async function deliverReply(
   return "sent";
 }
 
+/** A bubble of this batch's reply already on record. */
+interface SentPart {
+  /** The bubble's index (0 for a single-bubble / legacy reply). */
+  partIndex: number;
+  /** The contact has it (sent, delivered or read) — not merely attempted. */
+  delivered: boolean;
+}
+
 /**
- * True when this batch's reply was already sent (or definitively failed) by
- * an earlier attempt that died before closing the batch. A row still 'queued'
- * means that worker died mid-send: the message may or may not have left, so
- * it is marked failed for the team to check — never sent again. A row
- * WhatsApp did not accept (`meta.not_accepted`) is no send at all: skipped.
+ * The bubbles of this batch's reply an earlier attempt already put on record,
+ * one entry per bubble. A row still 'queued' means that worker died mid-send:
+ * the message may or may not have left, so it is marked failed for the team to
+ * check — and it still counts here, never sent again. A row WhatsApp did not
+ * accept (`meta.not_accepted`) is no send at all, and the batch's internal
+ * notes carry its id too but are no send: both are left out, so those bubbles
+ * are still sent. A reply sent before this feature has no `part_index`; it
+ * counts as bubble 0.
  */
-async function settleEarlierSend(
+async function scanSentParts(
   supabase: ReturnType<typeof svc>,
   batch: MessageBatch,
-): Promise<{ delivered: boolean } | null> {
+): Promise<SentPart[]> {
   const { data, error } = await supabase
     .from("messages")
     .select("id, status, meta")
@@ -1431,26 +1526,69 @@ async function settleEarlierSend(
     .eq("direction", "out")
     .contains("meta", { batch_id: batch.id })
     .not("meta", "cs", JSON.stringify({ not_accepted: true }))
-    // The batch's internal notes carry its id too; they are no send.
-    .not("meta", "cs", JSON.stringify({ internal: true }))
-    .limit(1);
+    .not("meta", "cs", JSON.stringify({ internal: true }));
   if (error) {
     throw new Error(`[buffer] earlier-send lookup failed: ${error.message}`);
   }
-  const row = (data ?? [])[0] as
-    | { id: string; status: string; meta: Record<string, unknown> | null }
-    | undefined;
-  if (!row) return null;
+  const rows = (data ?? []) as {
+    id: string;
+    status: string;
+    meta: Record<string, unknown> | null;
+  }[];
 
-  if (row.status === "queued" && row.meta?.dev_mode !== true) {
-    await supabase
-      .from("messages")
-      .update({ status: "failed", error_message: UNCONFIRMED_SEND_ERROR })
-      .eq("id", row.id)
-      .eq("workspace_id", batch.workspace_id);
+  const parts: SentPart[] = [];
+  for (const row of rows) {
+    const idx =
+      typeof row.meta?.part_index === "number" ? row.meta.part_index : 0;
+    parts.push({
+      partIndex: idx,
+      delivered: ["sent", "delivered", "read"].includes(row.status),
+    });
+    if (row.status === "queued" && row.meta?.dev_mode !== true) {
+      await supabase
+        .from("messages")
+        .update({ status: "failed", error_message: UNCONFIRMED_SEND_ERROR })
+        .eq("id", row.id)
+        .eq("workspace_id", batch.workspace_id);
+    }
   }
-  // Sent, delivered or read: the contact has it.
-  return { delivered: ["sent", "delivered", "read"].includes(row.status) };
+  return parts;
+}
+
+/**
+ * On a reclaimed/retried batch, decides whether this attempt still needs to
+ * deliver the reply. Returns non-null — the reply is settled, don't send it
+ * again — when every bubble is already on record, OR when there is no saved
+ * `pendingReply` to resume from (a lost checkpoint: the missing bubbles' text
+ * can't be reconstructed, so whatever is on record is treated as the whole
+ * reply). Returns null when nothing has been sent yet, OR when only SOME
+ * bubbles are on record and we still hold the text: processing then continues
+ * to deliverReply, which sends only the missing bubbles — never a bubble
+ * already sent. `delivered` is true only when every expected bubble reached
+ * the contact.
+ */
+async function settleEarlierSend(
+  supabase: ReturnType<typeof svc>,
+  batch: MessageBatch,
+  pendingReply: string | null,
+): Promise<{ delivered: boolean } | null> {
+  const parts = await scanSentParts(supabase, batch);
+  if (parts.length === 0) return null;
+
+  const sent = new Set(parts.map((p) => p.partIndex));
+  const delivered = new Set(
+    parts.filter((p) => p.delivered).map((p) => p.partIndex),
+  );
+  // How many bubbles the whole reply has: from the checkpoint when we hold it
+  // (so the missing ones can be resumed), otherwise whatever is on record.
+  const expectedTotal =
+    pendingReply != null ? splitIntoBubbles(pendingReply).length : sent.size;
+
+  // Some bubbles on record but not all, and the text is still saved: let
+  // deliverReply resume the rest.
+  if (pendingReply != null && sent.size < expectedTotal) return null;
+
+  return { delivered: delivered.size >= expectedTotal };
 }
 
 /**
