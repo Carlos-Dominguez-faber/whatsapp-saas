@@ -380,8 +380,15 @@ test("hsFetch corta por timeout con el deadline de la corrida y lo reporta como 
       init.signal?.addEventListener("abort", () => reject(init.signal?.reason)),
     ),
   );
-  const res = await hs.hsDeadline.run(Date.now() + 50, () => hs.hsFetch("tok", "/lento"));
-  assert.deepEqual(res, { ok: false, status: 0, code: "timeout", body: "" });
+  // El timer de AbortSignal.timeout no mantiene vivo el event loop (en producción lo hace el
+  // socket del fetch): sin este, Node termina antes del aborto y cancela el resto del archivo.
+  const keepAlive = setTimeout(() => {}, 5_000);
+  try {
+    const res = await hs.hsDeadline.run(Date.now() + 50, () => hs.hsFetch("tok", "/lento"));
+    assert.deepEqual(res, { ok: false, status: 0, code: "timeout", body: "" });
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });
 
 test("hsFetch con el deadline ya vencido no llama a HubSpot", async () => {
